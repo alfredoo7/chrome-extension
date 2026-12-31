@@ -3,6 +3,20 @@
   "name": "Workbench Bridge · Chrome 工作台桥接助手",
   "version": "2.0.0",
   "description": "统一承接 Bag 工作台标签组联动与 Garden Alfred (ct) 活跃标签搜索/定位/关闭。",
+  "icons": {
+    "16": "icons/icon16.png",
+    "32": "icons/icon32.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  },
+  "action": {
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "32": "icons/icon32.png",
+      "48": "icons/icon48.png",
+      "128": "icons/icon128.png"
+    }
+  },
   "permissions": ["tabs", "tabGroups", "nativeMessaging"],
   "background": {
     "service_worker": "background.js"
