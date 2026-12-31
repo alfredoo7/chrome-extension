@@ -15,33 +15,96 @@ async function extractXiaoheiheInPage(mode) {
   const getPostAnchors = () =>
     Array.from(document.querySelectorAll(LINK_SELECTOR));
 
+  const getCanonicalUrlSet = () => {
+    const set = new Set();
+    for (const a of getPostAnchors()) {
+      try {
+        const u = new URL(a.getAttribute("href") || "", location.origin);
+        set.add(`${u.origin}${u.pathname}`);
+      } catch {
+        // ignore invalid href
+      }
+    }
+    return set;
+  };
+
   const findScrollContainers = () => {
     const containers = [];
     const candidates = document.querySelectorAll("main, section, div");
     for (const el of candidates) {
-      if (el.scrollHeight <= el.clientHeight + 200) continue;
-      if (el.clientHeight < 300) continue;
+      if (el.scrollHeight <= el.clientHeight + 120) continue;
+      if (el.clientHeight < 250) continue;
       const style = window.getComputedStyle(el);
       const overflowY = style.overflowY;
-      if (overflowY === "auto" || overflowY === "scroll") {
+      if (
+        overflowY === "auto" ||
+        overflowY === "scroll" ||
+        overflowY === "overlay"
+      ) {
         containers.push(el);
       }
     }
     return containers;
   };
 
-  const nudgeScrollDown = () => {
-    const step = Math.max(window.innerHeight * 1.35, 1000);
-    window.scrollBy({ top: step, behavior: "instant" });
-    for (const el of findScrollContainers()) {
-      el.scrollTop = Math.min(el.scrollTop + step, el.scrollHeight);
+  /**
+   * Xiaoheihe's scroll-list listens to `window` scroll (on `document.documentElement`)
+   * with a 100ms throttle/debounce and triggers `emit("load")` when:
+   *   scrollHeight - (scrollTop + clientHeight) < 900
+   * So we must scroll all the way to `scrollHeight` and explicitly dispatch a
+   * `scroll` event (critical when the tab is in the background).
+   */
+  const scrollToBottomAndFire = async (withBounce = false) => {
+    const docEl = document.documentElement;
+    const maxY = Math.max(
+      docEl?.scrollHeight || 0,
+      document.body?.scrollHeight || 0
+    );
+
+    if (withBounce && maxY > 500) {
+      const upY = Math.max(0, maxY - 450);
+      window.scrollTo({ top: upY, behavior: "instant" });
+      if (docEl) docEl.scrollTop = upY;
+      window.dispatchEvent(new Event("scroll"));
+      await sleep(160);
     }
+
+    const latestMaxY = Math.max(
+      docEl?.scrollHeight || 0,
+      document.body?.scrollHeight || 0
+    );
+    window.scrollTo({ top: latestMaxY, behavior: "instant" });
+    if (docEl) docEl.scrollTop = latestMaxY;
+    window.dispatchEvent(new Event("scroll"));
+    document.dispatchEvent(new Event("scroll"));
+
+    for (const el of findScrollContainers()) {
+      el.scrollTop = el.scrollHeight;
+      el.dispatchEvent(new Event("scroll"));
+    }
+
     const anchors = getPostAnchors();
     const last = anchors[anchors.length - 1];
     if (last && typeof last.scrollIntoView === "function") {
       last.scrollIntoView({ block: "end", behavior: "instant" });
+      // Re-clamp to very bottom after scrollIntoView in case footer/padding sits below
+      const afterMaxY = Math.max(
+        docEl?.scrollHeight || 0,
+        document.body?.scrollHeight || 0
+      );
+      window.scrollTo({ top: afterMaxY, behavior: "instant" });
+      if (docEl) docEl.scrollTop = afterMaxY;
+      window.dispatchEvent(new Event("scroll"));
     }
   };
+
+  const hasNeedLoginBanner = () =>
+    Boolean(document.querySelector(".scroll-list__to-login"));
+
+  const hasNoMoreBanner = () =>
+    Boolean(document.querySelector(".scroll-list__no-more-desc"));
+
+  let addedCount = 0;
 
   if (mode === "refresh") {
     // Wait up to 6s for SPA hydration & initial feed render
@@ -53,20 +116,42 @@ async function extractXiaoheiheInPage(mode) {
       await sleep(300);
     }
   } else if (mode === "load-more") {
-    const beforeCount = getPostAnchors().length;
-    nudgeScrollDown();
-    const deadline = Date.now() + 4500;
-    let nudgedAgain = false;
+    // If tab was freshly created on cold load-more, wait for initial posts first
+    if (getPostAnchors().length === 0) {
+      const initDeadline = Date.now() + 5000;
+      while (Date.now() < initDeadline && getPostAnchors().length === 0) {
+        await sleep(250);
+      }
+    }
+
+    const beforeUrls = getCanonicalUrlSet();
+    await scrollToBottomAndFire(false);
+
+    const deadline = Date.now() + 6000;
+    let bounced = false;
     while (Date.now() < deadline) {
       await sleep(300);
-      const currentCount = getPostAnchors().length;
-      if (currentCount > beforeCount) {
-        await sleep(250);
+
+      if (hasNeedLoginBanner() || hasNoMoreBanner()) {
         break;
       }
-      if (!nudgedAgain && Date.now() > deadline - 2200) {
-        nudgedAgain = true;
-        nudgeScrollDown();
+
+      const currentUrls = getCanonicalUrlSet();
+      let newlyFound = 0;
+      for (const u of currentUrls) {
+        if (!beforeUrls.has(u)) newlyFound += 1;
+      }
+
+      if (newlyFound > 0) {
+        addedCount = newlyFound;
+        // Let remaining items in the same page batch finish rendering
+        await sleep(300);
+        break;
+      }
+
+      if (!bounced && Date.now() > deadline - 3800) {
+        bounced = true;
+        await scrollToBottomAndFire(true);
       }
     }
   }
@@ -169,11 +254,12 @@ async function extractXiaoheiheInPage(mode) {
     }
 
     let author = pickFirstText(scope, [
+      ".bbs-new-style-bottom__user-name",
+      '[class*="user-name"]',
       '[class*="author"]',
       '[class*="Author"]',
       '[class*="nickname"]',
       '[class*="nick"]',
-      '[class*="user-name"]',
       '[class*="username"]',
     ]);
     if (
@@ -223,6 +309,9 @@ async function extractXiaoheiheInPage(mode) {
   return {
     posts,
     pageUrl: location.href,
+    addedCount: mode === "load-more" ? addedCount : posts.length,
+    needLogin: hasNeedLoginBanner(),
+    noMore: hasNoMoreBanner(),
   };
 }
 

@@ -303,6 +303,9 @@ async function handleMoyuAction(payload) {
     ok: true,
     posts: data.posts,
     pageUrl: data.pageUrl || adapter.homeUrl,
+    addedCount: typeof data.addedCount === "number" ? data.addedCount : undefined,
+    needLogin: Boolean(data.needLogin),
+    noMore: Boolean(data.noMore),
     hasManagedTab: managed,
     idleCloseMinutes: IDLE_CLOSE_MINUTES,
   };
