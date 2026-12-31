@@ -1,0 +1,24 @@
+{
+  "manifest_version": 3,
+  "name": "Moyu Site Bridge",
+  "version": "1.0.0",
+  "description": "为本地工作台（Bag）按需桥接已登录社区站点（小黑盒等），支持多站点适配与闲置自动释放后台标签，零闲置内存占用",
+  "permissions": ["tabs", "scripting", "alarms", "storage"],
+  "host_permissions": [
+    "https://www.xiaoheihe.cn/*"
+  ],
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "http://localhost:*/*",
+        "http://127.0.0.1:*/*"
+      ],
+      "js": ["content.js"],
+      "run_at": "document_idle"
+    }
+  ]
+}
