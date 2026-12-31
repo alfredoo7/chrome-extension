@@ -49,7 +49,13 @@ async function getLiveTab(tabId) {
   }
 }
 
-function waitForTabComplete(tabId, timeoutMs = 15000) {
+/**
+ * Wait for a tab to reach `status === "complete"` on the target origin.
+ * When `triggerAction` is provided (e.g. reload or url navigation), listeners
+ * are attached BEFORE triggering so we never resolve early on the stale
+ * pre-navigation `status === "complete"`.
+ */
+function waitForTabNavigation(tabId, { expectedOrigin = "", triggerAction = null, timeoutMs = 15000 } = {}) {
   return new Promise((resolve) => {
     let settled = false;
     const finish = () => {
@@ -61,10 +67,14 @@ function waitForTabComplete(tabId, timeoutMs = 15000) {
       resolve();
     };
 
+    const matchesOrigin = (url) =>
+      !expectedOrigin || (typeof url === "string" && url.startsWith(expectedOrigin));
+
     const timer = setTimeout(finish, timeoutMs);
 
-    function onUpdated(updatedId, info) {
-      if (updatedId === tabId && info.status === "complete") {
+    function onUpdated(updatedId, info, updatedTab) {
+      if (updatedId !== tabId) return;
+      if (info.status === "complete" && matchesOrigin(updatedTab?.url)) {
         finish();
       }
     }
@@ -78,14 +88,20 @@ function waitForTabComplete(tabId, timeoutMs = 15000) {
     chrome.tabs.onUpdated.addListener(onUpdated);
     chrome.tabs.onRemoved.addListener(onRemoved);
 
-    chrome.tabs.get(tabId).then(
-      (tab) => {
-        if (tab && tab.status === "complete") {
-          finish();
-        }
-      },
-      () => finish()
-    );
+    if (typeof triggerAction === "function") {
+      Promise.resolve()
+        .then(() => triggerAction())
+        .catch(() => finish());
+    } else {
+      chrome.tabs.get(tabId).then(
+        (tab) => {
+          if (tab && tab.status === "complete" && matchesOrigin(tab.url)) {
+            finish();
+          }
+        },
+        () => finish()
+      );
+    }
   });
 }
 
@@ -176,7 +192,11 @@ async function handleMoyuAction(payload) {
       await clearManagedTab(adapter.id);
       await chrome.tabs.update(managedTab.id, { active: true });
       await chrome.windows.update(managedTab.windowId, { focused: true });
-      return { ok: true, pageUrl: managedTab.url || adapter.homeUrl, hasManagedTab: false };
+      return {
+        ok: true,
+        pageUrl: managedTab.url || adapter.homeUrl,
+        hasManagedTab: false,
+      };
     }
 
     const existing = await chrome.tabs.query({ url: adapter.urlPattern });
@@ -184,14 +204,22 @@ async function handleMoyuAction(payload) {
     if (target) {
       await chrome.tabs.update(target.id, { active: true });
       await chrome.windows.update(target.windowId, { focused: true });
-      return { ok: true, pageUrl: target.url || adapter.homeUrl, hasManagedTab: false };
+      return {
+        ok: true,
+        pageUrl: target.url || adapter.homeUrl,
+        hasManagedTab: false,
+      };
     }
 
     const opened = await chrome.tabs.create({
       url: adapter.homeUrl,
       active: true,
     });
-    return { ok: true, pageUrl: opened.url || adapter.homeUrl, hasManagedTab: false };
+    return {
+      ok: true,
+      pageUrl: opened.url || adapter.homeUrl,
+      hasManagedTab: false,
+    };
   }
 
   if (mode === "close-source") {
@@ -216,23 +244,30 @@ async function handleMoyuAction(payload) {
 
   const { tab, created, managed } = await resolveSiteTab(adapter);
   const tabId = tab.id;
+  const expectedOrigin = adapter.origin || "";
 
   if (mode === "refresh") {
     if (created) {
-      await waitForTabComplete(tabId);
+      await waitForTabNavigation(tabId, { expectedOrigin });
     } else if (!adapter.isHomeUrl(tab.url)) {
-      await chrome.tabs.update(tabId, { url: adapter.homeUrl });
-      await waitForTabComplete(tabId);
+      await waitForTabNavigation(tabId, {
+        expectedOrigin,
+        triggerAction: () => chrome.tabs.update(tabId, { url: adapter.homeUrl }),
+      });
     } else {
-      await chrome.tabs.reload(tabId);
-      await waitForTabComplete(tabId);
+      await waitForTabNavigation(tabId, {
+        expectedOrigin,
+        triggerAction: () => chrome.tabs.reload(tabId),
+      });
     }
   } else if (mode === "load-more") {
-    if (created || !adapter.isHomeUrl(tab.url)) {
-      if (!created) {
-        await chrome.tabs.update(tabId, { url: adapter.homeUrl });
-      }
-      await waitForTabComplete(tabId);
+    if (created) {
+      await waitForTabNavigation(tabId, { expectedOrigin });
+    } else if (!adapter.isHomeUrl(tab.url)) {
+      await waitForTabNavigation(tabId, {
+        expectedOrigin,
+        triggerAction: () => chrome.tabs.update(tabId, { url: adapter.homeUrl }),
+      });
     }
   }
 
@@ -240,11 +275,20 @@ async function handleMoyuAction(payload) {
     await scheduleIdleClose(adapter.id);
   }
 
-  const results = await chrome.scripting.executeScript({
-    target: { tabId },
-    func: adapter.extractInPage,
-    args: [mode],
-  });
+  let results;
+  try {
+    results = await chrome.scripting.executeScript({
+      target: { tabId },
+      func: adapter.extractInPage,
+      args: [mode],
+    });
+  } catch (err) {
+    return {
+      ok: false,
+      hasManagedTab: managed,
+      error: `读取${adapter.name}页面脚本失败：${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
 
   const data = results?.[0]?.result;
   if (!data || !Array.isArray(data.posts)) {
